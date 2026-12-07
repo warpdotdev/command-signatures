@@ -157,6 +157,128 @@ mod tests {
         }
     }
 
+    /// Option names that are already defined by more than one option entry within the same
+    /// command or subcommand. Each line is `<command path> <option name>`, where the path joins
+    /// the command and subcommand names with `/`.
+    ///
+    /// This baseline only shrinks: new duplicates fail `no_new_duplicate_option_names`, and
+    /// entries that are fixed must be deleted so they cannot come back.
+    const DUPLICATE_OPTION_BASELINE: &str = include_str!("duplicate_option_baseline.txt");
+
+    fn collect_duplicate_option_names(signature: &Signature, path: &str, out: &mut Vec<String>) {
+        let mut seen = HashSet::new();
+        let mut reported = HashSet::new();
+        for option in signature.options() {
+            // A name repeated inside a single entry's alias list is not a cross-entry conflict.
+            for name in option.names().unique() {
+                if !seen.insert(name) && reported.insert(name) {
+                    out.push(format!("{path} {name}"));
+                }
+            }
+        }
+        for subcommand in signature.subcommands() {
+            let subcommand_path = format!("{path}/{}", subcommand.name());
+            collect_duplicate_option_names(subcommand, &subcommand_path, out);
+        }
+    }
+
+    fn duplicate_option_names(signature: &Signature) -> Vec<String> {
+        let mut out = Vec::new();
+        collect_duplicate_option_names(signature, signature.name(), &mut out);
+        out
+    }
+
+    /// An option name may appear on only one option entry of a command or subcommand. Aliases
+    /// such as `["-h", "--help"]` belong in a single entry's name list. Existing violations are
+    /// listed in `duplicate_option_baseline.txt`.
+    #[test]
+    fn no_new_duplicate_option_names() {
+        let baseline: HashSet<&str> = DUPLICATE_OPTION_BASELINE
+            .lines()
+            .filter(|line| !line.is_empty())
+            .collect();
+
+        let mut found = HashSet::new();
+        let mut new_duplicates = Vec::new();
+        for name in all_signature_names() {
+            let signature =
+                signature_by_name(name).unwrap_or_else(|| panic!("{name} failed to deserialize"));
+            for duplicate in duplicate_option_names(&signature) {
+                if !baseline.contains(duplicate.as_str()) {
+                    new_duplicates.push(duplicate.clone());
+                }
+                found.insert(duplicate);
+            }
+        }
+
+        new_duplicates.sort();
+        assert!(
+            new_duplicates.is_empty(),
+            "These option names are defined by more than one option entry in the same command \
+             (format: `<command path> <option name>`). Merge the entries, using a name array for \
+             aliases, or remove the repeated name:\n{}",
+            new_duplicates.join("\n")
+        );
+
+        let mut fixed = baseline
+            .iter()
+            .filter(|entry| !found.contains(**entry))
+            .copied()
+            .collect_vec();
+        fixed.sort();
+        assert!(
+            fixed.is_empty(),
+            "These duplicates are fixed. Delete them from duplicate_option_baseline.txt:\n{}",
+            fixed.join("\n")
+        );
+    }
+
+    #[test]
+    fn duplicate_option_names_detects_repeats_and_ignores_aliases() {
+        let option = |names: &[&str]| Opt {
+            exact_string: names.iter().map(|name| name.to_string()).collect(),
+            description: None,
+            arguments: None,
+            required: false,
+            priority: Default::default(),
+        };
+        let command = |name: &str, options: Vec<Opt>, subcommands: Vec<Signature>| Signature {
+            name: name.to_string(),
+            alias_generator: None,
+            description: None,
+            arguments: None,
+            subcommands: Some(subcommands),
+            options: Some(options),
+            priority: Default::default(),
+            parser_directives: Default::default(),
+        };
+
+        // Aliases on one entry, the same short flag on a different command, and a name repeated
+        // inside one entry's own alias list are all fine.
+        let valid = command(
+            "tool",
+            vec![option(&["-h", "--help"]), option(&["-v", "-v"])],
+            vec![command("sub", vec![option(&["-h"])], vec![])],
+        );
+        assert!(duplicate_option_names(&valid).is_empty());
+
+        // The same name on two entries is reported once, for the command that defines it.
+        let invalid = command(
+            "tool",
+            vec![option(&["-a"])],
+            vec![command(
+                "sub",
+                vec![
+                    option(&["-f", "--force"]),
+                    option(&["--force"]),
+                    option(&["--force"]),
+                ],
+                vec![],
+            )],
+        );
+        assert_eq!(duplicate_option_names(&invalid), vec!["tool/sub --force"]);
+    }
+
     /// Ensures no unquoted '\n' can be found.
     fn has_unsafe_newlines(str: &str) -> bool {
         let mut quote_char: Option<char> = None;
